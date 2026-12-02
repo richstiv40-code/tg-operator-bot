@@ -465,6 +465,9 @@ async def main() -> None:
         raise RuntimeError("BOT_TOKEN .env faylida ko'rsatilmagan!")
 
     db.init_db()
+    if not db.list_operators():
+        import seed_data
+        seed_data.main()
     bot = Bot(token=BOT_TOKEN)
     scheduler = setup_scheduler(bot, TIMEZONE)
     scheduler.start()
