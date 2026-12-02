@@ -1,12 +1,15 @@
 import logging
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import aiohttp
 from aiogram import Bot
 from aiogram.types import FSInputFile
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 import db
 
@@ -165,6 +168,16 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
                 logger.exception("Uborka eslatmasini yuborishda xato: %s", e)
 
 
+async def self_ping() -> None:
+    url = os.getenv("RENDER_EXTERNAL_URL", "https://tg-operator-bot.onrender.com").rstrip("/") + "/health"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                logger.info("Self-ping %s -> %s", url, resp.status)
+    except Exception as e:
+        logger.warning("Self-ping xato: %s", e)
+
+
 def setup_scheduler(bot: Bot, timezone_name: str) -> AsyncIOScheduler:
     tz = ZoneInfo(timezone_name)
     scheduler = AsyncIOScheduler(timezone=tz)
@@ -173,6 +186,12 @@ def setup_scheduler(bot: Bot, timezone_name: str) -> AsyncIOScheduler:
         trigger=CronTrigger(second=0, timezone=tz),
         args=[bot, tz],
         id="minute_checker",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        self_ping,
+        trigger=IntervalTrigger(minutes=5, timezone=tz),
+        id="render_self_ping",
         replace_existing=True,
     )
     return scheduler
