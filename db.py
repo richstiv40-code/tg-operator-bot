@@ -27,7 +27,7 @@ WEEKDAY_ALIASES = {
 
 DEFAULT_SETTINGS = {
     "owner_id": "1429915986",
-    "group_id": "",
+    "group_id": "-1005732109022",
     "day_off_remind_time": "15:00",
     "cleaning_remind_times": "21:00,00:00",
     "auto_photo_enabled": "1",
