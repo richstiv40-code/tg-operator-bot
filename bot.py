@@ -1,0 +1,484 @@
+import asyncio
+import logging
+import os
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
+from dotenv import load_dotenv
+
+import db
+from scheduler import (
+    send_cleaning_reminder,
+    send_day_off_reminder,
+    send_shift_end_reminder,
+    setup_scheduler,
+)
+
+load_dotenv()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+TIMEZONE = os.getenv("TIMEZONE", "Asia/Tashkent").strip()
+ADMIN_IDS = {
+    int(x.strip())
+    for x in os.getenv("ADMIN_IDS", "").split(",")
+    if x.strip().isdigit()
+}
+
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+dp = Dispatcher()
+
+
+def is_owner(message: Message) -> bool:
+    if not message.from_user:
+        return False
+    uid = message.from_user.id
+    if ADMIN_IDS:
+        return uid in ADMIN_IDS
+    owner_id = db.get_setting("owner_id")
+    if not owner_id:
+        return False
+    return str(uid) == owner_id
+
+
+def format_help() -> str:
+    return (
+        "🤖 <b>Operatorlar nazorat boti (Tungi smena)</b>\n\n"
+        "<b>Asosiy buyruqlar (faqat siz uchun):</b>\n"
+        "• <code>/set_group</code> — shu gruppani asosiy gruppa qilib saqlash\n"
+        "• <code>/ops</code> — barcha operatorlar ro'yxati (ID, dam va uborka kunlari)\n"
+        "• <code>/link_op ID @username</code> — operatorga Telegram username biriktirish (otmetka uchun)\n"
+        "• <code>/del_op ID</code> — operatorni o'chirish\n"
+        "• <code>/uborka_vaqt 21:00,00:00</code> — uborka eslatma vaqtlarini belgilash\n"
+        "• <code>/dam_vaqt 16:00</code> — dam kuni eslatma vaqtini belgilash\n"
+        "• <code>/sozlamalar</code> — joriy sozlamalarni ko'rish\n\n"
+        "<b>Gruppaga xabar yuborish:</b>\n"
+        "• <code>/yubor xabar matni</code> — bot nomidan gruppaga xabar yuborish\n"
+        "• <code>/all xabar matni</code> — barcha operatorlarni otmetka qilib gruppaga yuborish\n\n"
+        "<b>Test buyruqlari (gruppaga yuboradi):</b>\n"
+        "• <code>/test_rasm</code> — 5 minut qolgan rasm eslatmasini gruppaga yuborish\n"
+        "• <code>/test_dam</code> — bugungi dam kuni eslatmasini gruppaga yuborish\n"
+        "• <code>/test_uborka</code> — bugungi uborka eslatmasini gruppaga yuborish"
+    )
+
+
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📌 Buyruqlar"), KeyboardButton(text="⚙️ Sozlamalar")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def commands_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📅 Bugungi jadval"), KeyboardButton(text="🌴 Dam kuni")],
+            [KeyboardButton(text="🧹 Uborka eslatmasi"), KeyboardButton(text="📸 Rasm eslatmasi")],
+            [KeyboardButton(text="⬅️ Orqaga")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def settings_menu_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🔄 Avto rasm"), KeyboardButton(text="📋 Operatorlar")],
+            [KeyboardButton(text="📊 Joriy sozlamalar"), KeyboardButton(text="⬅️ Orqaga")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+@dp.message(Command("start", "help"))
+async def cmd_help(message: Message) -> None:
+    if not message.from_user:
+        return
+    owner_id = db.get_setting("owner_id")
+    kb = main_menu_keyboard() if message.chat.type == "private" else None
+    if not owner_id and not ADMIN_IDS and message.chat.type == "private":
+        db.set_setting("owner_id", str(message.from_user.id))
+        await message.answer(
+            f"✅ Siz botning <b>yagona egasi</b> sifatida saqlandingiz (ID: <code>{message.from_user.id}</code>).\n"
+            f"Endi botdan faqat siz foydalana olasiz!\n\n" + format_help(),
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
+    if not is_owner(message):
+        return
+    await message.answer(format_help(), parse_mode="HTML", reply_markup=kb)
+
+
+@dp.message(Command("set_group"))
+async def cmd_set_group(message: Message) -> None:
+    if not is_owner(message):
+        return
+    if message.chat.type not in ("group", "supergroup"):
+        await message.reply("⚠️ Bu buyruqni gruppaning ichida yuboring.")
+        return
+    db.set_setting("group_id", str(message.chat.id))
+    await message.reply(f"✅ Gruppa saqlandi! ID: <code>{message.chat.id}</code>", parse_mode="HTML")
+
+
+@dp.message(Command("link_op"))
+async def cmd_link_op(message: Message) -> None:
+    if not is_owner(message):
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) != 3 or not parts[1].isdigit():
+        await message.reply(
+            "⚠️ Format: <code>/link_op ID @username</code>\n"
+            "Misol: <code>/link_op 1 @adiba_op</code> (ID ni <code>/ops</code> dan ko'ring)",
+            parse_mode="HTML",
+        )
+        return
+
+    op_id = int(parts[1])
+    name = db.link_username(op_id, parts[2])
+    if name:
+        await message.reply(f"✅ <b>{name}</b> ga @{parts[2].lstrip('@').lower()} biriktirildi!", parse_mode="HTML")
+    else:
+        await message.reply("❌ Bunday ID li operator topilmadi.")
+
+
+@dp.message(Command("del_op"))
+async def cmd_del_op(message: Message) -> None:
+    if not is_owner(message):
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.reply("⚠️ Format: <code>/del_op ID</code>", parse_mode="HTML")
+        return
+
+    name = db.delete_operator_by_id(int(parts[1]))
+    if name:
+        await message.reply(f"🗑 <b>{name}</b> o'chirildi.", parse_mode="HTML")
+    else:
+        await message.reply("❌ Bunday ID li operator topilmadi.")
+
+
+@dp.message(Command("ops"))
+async def cmd_ops(message: Message) -> None:
+    if not is_owner(message):
+        return
+    ops = db.list_operators()
+    if not ops:
+        await message.reply("📋 Hozircha operatorlar ro'yxati bo'sh.")
+        return
+
+    lines = ["📋 <b>Operatorlar ro'yxati:</b>\n"]
+    for op in ops:
+        tag = f"@{op['username']}" if op["username"] else "<i>username yo'q</i>"
+        uborka = db.WEEKDAYS_UZ[op["cleaning_day"]] if op["cleaning_day"] is not None else "yo'q"
+        off_days = [
+            db.WEEKDAYS_UZ[int(d)] for d, v in op["schedule"].items() if v.lower() == "off"
+        ]
+        dam = ", ".join(off_days) if off_days else "yo'q"
+        shifts = sorted({v for v in op["schedule"].values() if v.lower() != "off"})
+        smena = ", ".join(shifts) if shifts else "kiritilmagan"
+        lines.append(
+            f"<b>{op['id']}. {op['full_name']}</b> ({tag})\n"
+            f"   ⏰ {smena} | 🌴 Dam: {dam} | 🧹 Uborka: {uborka}"
+        )
+    await message.reply("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("uborka_vaqt"))
+async def cmd_uborka_vaqt(message: Message) -> None:
+    if not is_owner(message):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply("⚠️ Format: <code>/uborka_vaqt 21:00,00:00</code>", parse_mode="HTML")
+        return
+
+    times = [t.strip() for t in parts[1].split(",") if t.strip()]
+    if not times or not all(TIME_RE.match(t) for t in times):
+        await message.reply("⚠️ Vaqtlar <code>HH:MM</code> formatida bo'lsin (masalan: <code>21:00,00:00</code>).", parse_mode="HTML")
+        return
+
+    db.set_setting("cleaning_remind_times", ",".join(times))
+    await message.reply(f"✅ Uborka eslatma vaqtlari saqlandi: <code>{', '.join(times)}</code>", parse_mode="HTML")
+
+
+@dp.message(Command("dam_vaqt"))
+async def cmd_dam_vaqt(message: Message) -> None:
+    if not is_owner(message):
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not TIME_RE.match(parts[1]):
+        await message.reply("⚠️ Format: <code>/dam_vaqt 16:00</code>", parse_mode="HTML")
+        return
+
+    db.set_setting("day_off_remind_time", parts[1])
+    await message.reply(f"✅ Dam kuni eslatma vaqti saqlandi: <b>{parts[1]}</b>", parse_mode="HTML")
+
+
+@dp.message(Command("sozlamalar"))
+async def cmd_settings(message: Message) -> None:
+    if not is_owner(message):
+        return
+    group_id = db.get_setting("group_id") or "belgilanmagan (/set_group)"
+    dam_vaqt = db.get_setting("day_off_remind_time")
+    cleaning_times = db.get_setting("cleaning_remind_times")
+    auto_photo = "✅ YOQILGAN" if db.get_setting("auto_photo_enabled") == "1" else "⏸ O'CHIRILGAN"
+
+    await message.reply(
+        f"⚙️ <b>Sozlamalar:</b>\n\n"
+        f"• Gruppa ID: <code>{group_id}</code>\n"
+        f"• Vaqt mintaqasi: <code>{TIMEZONE}</code>\n"
+        f"• Avto rasm (5 min oldin): <b>{auto_photo}</b>\n"
+        f"• Kunlik jadval/dam vaqti: <b>{dam_vaqt}</b>\n"
+        f"• Uborka eslatma vaqtlari: <code>{cleaning_times}</code>\n\n"
+        f"<b>O'zgartirish uchun:</b>\n"
+        f"• <code>/dam_vaqt 15:00</code>\n"
+        f"• <code>/uborka_vaqt 21:00,00:00</code>\n"
+        f"• <code>/link_op ID @username</code>\n"
+        f"• Gruppada <code>/set_group</code>",
+        parse_mode="HTML",
+        reply_markup=main_menu_keyboard() if message.chat.type == "private" else None,
+    )
+
+
+@dp.message(Command("yubor", "all"))
+async def cmd_send_to_group(message: Message, bot: Bot) -> None:
+    if not is_owner(message):
+        return
+
+    group_id_str = db.get_setting("group_id")
+    if not group_id_str:
+        await message.reply("⚠️ Avval gruppada <code>/set_group</code> deb yozib gruppani saqlang.", parse_mode="HTML")
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply("⚠️ Format: <code>/yubor xabar matni</code> yoki <code>/all xabar matni</code>", parse_mode="HTML")
+        return
+
+    cmd = parts[0].lstrip("/").split("@")[0]
+    text = parts[1]
+    if cmd == "all":
+        from scheduler import format_mentions
+        ops = db.list_operators()
+        mentions = format_mentions(ops) if ops else ""
+        text = f"{text}\n\n{mentions}" if mentions else text
+
+    await bot.send_message(chat_id=int(group_id_str), text=text, parse_mode="HTML")
+    if message.chat.type == "private":
+        await message.reply("✅ Gruppaga yuborildi!")
+
+
+@dp.message(Command("test_rasm", "test_dam", "test_uborka"))
+async def cmd_test(message: Message, bot: Bot) -> None:
+    if not is_owner(message):
+        return
+
+    ops = db.list_operators()
+    if not ops:
+        await message.reply("⚠️ Operatorlar ro'yxati bo'sh.")
+        return
+
+    group_id_str = db.get_setting("group_id")
+    target_chat_id = int(group_id_str) if group_id_str else message.chat.id
+
+    tz = ZoneInfo(TIMEZONE)
+    now = datetime.now(tz)
+    today_idx = now.weekday()
+    cmd = (message.text or "").split()[0].lstrip("/").split("@")[0]
+
+    if cmd == "test_rasm":
+        await send_shift_end_reminder(bot, target_chat_id, ops[:3])
+    elif cmd == "test_dam":
+        today_off = [op for op in ops if op["schedule"].get(str(today_idx), "").lower() == "off"]
+        await send_day_off_reminder(bot, target_chat_id, today_off or ops[:2], today_idx)
+    elif cmd == "test_uborka":
+        today_clean = [op for op in ops if op["cleaning_day"] == today_idx]
+        await send_cleaning_reminder(bot, target_chat_id, today_clean or ops[:2], today_idx)
+
+    if message.chat.type == "private" and group_id_str:
+        await message.reply("✅ Gruppaga yuborildi!")
+
+
+def _find_mentioned_operators(text: str, ops: list[dict]) -> list[dict]:
+    low = text.lower()
+    if any(k in low for k in ("hammaga", "barchaga", "bollar", "operatorlar", "все", "всем")):
+        return ops
+    matched = []
+    for op in ops:
+        name_parts = [p.lower() for p in op["full_name"].split() if len(p) >= 3]
+        if any(part in low for part in name_parts):
+            matched.append(op)
+    return matched
+
+
+@dp.message(F.chat.type == "private", F.text.in_({
+    "📌 Buyruqlar",
+    "⚙️ Sozlamalar",
+    "⬅️ Orqaga",
+    "📅 Bugungi jadval",
+    "🌴 Dam kuni",
+    "🧹 Uborka eslatmasi",
+    "📸 Rasm eslatmasi",
+    "🔄 Avto rasm",
+    "📋 Operatorlar",
+    "📊 Joriy sozlamalar",
+}))
+async def handle_menu_buttons(message: Message, bot: Bot) -> None:
+    if not is_owner(message):
+        return
+
+    btn = message.text
+    if btn == "📌 Buyruqlar":
+        await message.answer("📌 <b>Buyruqlar bo'limi:</b>", parse_mode="HTML", reply_markup=commands_menu_keyboard())
+        return
+    if btn == "⚙️ Sozlamalar":
+        await message.answer("⚙️ <b>Sozlamalar bo'limi:</b>", parse_mode="HTML", reply_markup=settings_menu_keyboard())
+        return
+    if btn == "⬅️ Orqaga":
+        await message.answer("🏠 <b>Asosiy menyu:</b>", parse_mode="HTML", reply_markup=main_menu_keyboard())
+        return
+    if btn == "🔄 Avto rasm":
+        cur = db.get_setting("auto_photo_enabled") == "1"
+        new_val = "0" if cur else "1"
+        db.set_setting("auto_photo_enabled", new_val)
+        status = "✅ <b>YOQILDI</b> (ish tugashidan 5 minut oldin avto rasm eslatadi)" if new_val == "1" else "⏸ <b>O'CHIRILDI</b>"
+        await message.reply(f"🔄 Avto rasm eslatmasi: {status}", parse_mode="HTML", reply_markup=settings_menu_keyboard())
+        return
+    if btn == "📋 Operatorlar":
+        await cmd_ops(message)
+        return
+    if btn == "📊 Joriy sozlamalar":
+        await cmd_settings(message)
+        return
+
+    ops = db.list_operators()
+    if not ops:
+        await message.reply("⚠️ Operatorlar ro'yxati bo'sh.")
+        return
+
+    group_id_str = db.get_setting("group_id")
+    target_chat_id = int(group_id_str) if group_id_str else message.chat.id
+    tz = ZoneInfo(TIMEZONE)
+    today_idx = datetime.now(tz).weekday()
+
+    if btn == "📅 Bugungi jadval":
+        await send_day_off_reminder(bot, target_chat_id, ops, today_idx)
+    elif btn == "🌴 Dam kuni":
+        from scheduler import format_mentions
+        today_off = [op for op in ops if op["schedule"].get(str(today_idx), "").lower() == "off"]
+        if not today_off:
+            await message.reply("ℹ️ Bugun dam olish kunidagi operator yo'q.", reply_markup=main_menu_keyboard())
+            return
+        day_name = db.WEEKDAYS_UZ[today_idx]
+        text = (
+            f"🌴 <b>Dam olish kuni ({day_name})</b>\n\n"
+            f"{format_mentions(today_off)}\n\n"
+            f"Bugun sizlarga dam olish kuni! Yaxshi dam oling 😊"
+        )
+        await bot.send_message(chat_id=target_chat_id, text=text, parse_mode="HTML")
+    elif btn == "🧹 Uborka eslatmasi":
+        today_clean = [op for op in ops if op["cleaning_day"] == today_idx]
+        if not today_clean:
+            await message.reply("ℹ️ Bugun uborka kuni belgilangan operator yo'q.", reply_markup=main_menu_keyboard())
+            return
+        await send_cleaning_reminder(bot, target_chat_id, today_clean, today_idx)
+    elif btn == "📸 Rasm eslatmasi":
+        working_today = [
+            op for op in ops
+            if op["schedule"].get(str(today_idx), "") and op["schedule"].get(str(today_idx), "").lower() != "off"
+        ]
+        await send_shift_end_reminder(bot, target_chat_id, working_today or ops[:3])
+
+    if group_id_str:
+        await message.reply("✅ Gruppaga yuborildi!", reply_markup=main_menu_keyboard())
+
+
+@dp.message(F.chat.type == "private")
+async def handle_owner_free_message(message: Message, bot: Bot) -> None:
+    if not is_owner(message):
+        return
+    if message.text and message.text.startswith("/"):
+        return
+
+    group_id_str = db.get_setting("group_id")
+    if not group_id_str:
+        await message.reply("⚠️ Avval gruppada <code>/set_group</code> deb yozib gruppani saqlang.", parse_mode="HTML")
+        return
+
+    group_id = int(group_id_str)
+    ops = db.list_operators()
+    from scheduler import format_mentions
+
+    if message.photo:
+        caption = message.caption or ""
+        matched = _find_mentioned_operators(caption, ops) if caption else []
+        final_caption = f"{caption}\n\n{format_mentions(matched)}" if matched else caption
+        await bot.send_photo(
+            chat_id=group_id,
+            photo=message.photo[-1].file_id,
+            caption=final_caption or None,
+            parse_mode="HTML",
+        )
+        await message.reply("✅ Rasm gruppaga yuborildi!")
+    elif message.text:
+        matched = _find_mentioned_operators(message.text, ops)
+        final_text = f"{message.text}\n\n{format_mentions(matched)}" if matched else message.text
+        await bot.send_message(chat_id=group_id, text=final_text, parse_mode="HTML")
+        if matched:
+            await message.reply(f"✅ {len(matched)} ta operator otmetka qilinib gruppaga yuborildi!")
+        else:
+            await message.reply("✅ Xabar gruppaga yuborildi!")
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}))
+async def silent_group_auto_learn(message: Message) -> None:
+    # Gruppada bollar erkin yozaveradi — bot hech qanday javob bermaydi va to'sqinlik qilmaydi,
+    # faqat jimgina ularning Telegram ID / username ini eslab qoladi (keyin otmetka qilish uchun).
+    if message.from_user and not message.from_user.is_bot:
+        db.auto_link_tg_user(
+            tg_id=message.from_user.id,
+            username=message.from_user.username or "",
+            first_name=message.from_user.first_name or "",
+            last_name=message.from_user.last_name or "",
+        )
+
+
+async def main() -> None:
+    if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        raise RuntimeError("BOT_TOKEN .env faylida ko'rsatilmagan!")
+
+    db.init_db()
+    if not db.list_operators():
+        import seed_data
+        seed_data.main()
+    bot = Bot(token=BOT_TOKEN)
+    scheduler = setup_scheduler(bot, TIMEZONE)
+    scheduler.start()
+    logger.info("Bot ishga tushdi! Timezone: %s", TIMEZONE)
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler.shutdown(wait=False)
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
