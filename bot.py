@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
@@ -460,6 +461,19 @@ async def silent_group_auto_learn(message: Message) -> None:
         )
 
 
+async def start_health_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", lambda _req: web.Response(text="OK"))
+    app.router.add_get("/health", lambda _req: web.Response(text="OK"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("Health server listening on port %s", port)
+    return runner
+
+
 async def main() -> None:
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
         raise RuntimeError("BOT_TOKEN .env faylida ko'rsatilmagan!")
@@ -468,6 +482,8 @@ async def main() -> None:
     if not db.list_operators():
         import seed_data
         seed_data.main()
+
+    health_runner = await start_health_server()
     bot = Bot(token=BOT_TOKEN)
     scheduler = setup_scheduler(bot, TIMEZONE)
     scheduler.start()
@@ -478,6 +494,7 @@ async def main() -> None:
     finally:
         scheduler.shutdown(wait=False)
         await bot.session.close()
+        await health_runner.cleanup()
 
 
 if __name__ == "__main__":
