@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 import db
 from scheduler import (
     send_cleaning_reminder,
+    send_daily_owner_report,
     send_day_off_reminder,
     send_shift_end_reminder,
     setup_scheduler,
@@ -87,7 +88,7 @@ def commands_menu_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="📅 Bugungi jadval"), KeyboardButton(text="🌴 Dam kuni")],
             [KeyboardButton(text="🧹 Uborka eslatmasi"), KeyboardButton(text="📸 Rasm eslatmasi")],
-            [KeyboardButton(text="⬅️ Orqaga")],
+            [KeyboardButton(text="📊 Kunlik hisobot"), KeyboardButton(text="⬅️ Orqaga")],
         ],
         resize_keyboard=True,
     )
@@ -97,7 +98,8 @@ def settings_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="🔄 Avto rasm"), KeyboardButton(text="📋 Operatorlar")],
-            [KeyboardButton(text="📊 Joriy sozlamalar"), KeyboardButton(text="⬅️ Orqaga")],
+            [KeyboardButton(text="✏️ Tahrirlash"), KeyboardButton(text="📊 Joriy sozlamalar")],
+            [KeyboardButton(text="⬅️ Orqaga")],
         ],
         resize_keyboard=True,
     )
@@ -152,6 +154,90 @@ async def cmd_link_op(message: Message) -> None:
     name = db.link_username(op_id, parts[2])
     if name:
         await message.reply(f"✅ <b>{name}</b> ga @{parts[2].lstrip('@').lower()} biriktirildi!", parse_mode="HTML")
+    else:
+        await message.reply("❌ Bunday ID li operator topilmadi.")
+
+
+@dp.message(Command("add_op"))
+async def cmd_add_op(message: Message) -> None:
+    if not is_owner(message):
+        return
+    # Format: /add_op Ism Familiya 18:00-02:00 shanba juma
+    parts = (message.text or "").split()
+    if len(parts) < 5:
+        await message.reply(
+            "⚠️ Format: <code>/add_op Ism Familiya 18:00-02:00 dam_kuni uborka_kuni</code>\n"
+            "Misol: <code>/add_op Ali Valiyev 18:00-02:00 yakshanba juma</code>",
+            parse_mode="HTML",
+        )
+        return
+    uborka_idx = db.parse_weekday(parts[-1])
+    dam_idx = db.parse_weekday(parts[-2])
+    shift_str = parts[-3]
+    full_name = " ".join(parts[1:-3])
+    if "-" not in shift_str or dam_idx is None:
+        await message.reply("⚠️ Smena (`18:00-02:00`) yoki dam kuni noto'g'ri.", parse_mode="HTML")
+        return
+    sched = {str(d): ("off" if d == dam_idx else shift_str) for d in range(7)}
+    db.upsert_operator(full_name=full_name, schedule=sched, cleaning_day=uborka_idx)
+    await message.reply(
+        f"✅ <b>{full_name}</b> saqlandi!\n"
+        f"⏰ Smena: <code>{shift_str}</code> | 🌴 Dam: <b>{db.WEEKDAYS_UZ[dam_idx]}</b> | "
+        f"🧹 Uborka: <b>{db.WEEKDAYS_UZ[uborka_idx] if uborka_idx is not None else 'yoq'}</b>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("set_dam"))
+async def cmd_set_dam(message: Message) -> None:
+    if not is_owner(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3 or not parts[1].isdigit():
+        await message.reply("⚠️ Format: <code>/set_dam ID shanba</code>", parse_mode="HTML")
+        return
+    day_idx = db.parse_weekday(parts[2])
+    if day_idx is None:
+        await message.reply("⚠️ Hafta kuni noto'g'ri (masalan: <code>dushanba</code>, <code>shanba</code>).", parse_mode="HTML")
+        return
+    name = db.update_operator_day_off(int(parts[1]), day_idx)
+    if name:
+        await message.reply(f"✅ <b>{name}</b> ning dam kuni <b>{db.WEEKDAYS_UZ[day_idx]}</b> ga o'zgartirildi!", parse_mode="HTML")
+    else:
+        await message.reply("❌ Bunday ID li operator topilmadi.")
+
+
+@dp.message(Command("set_smena"))
+async def cmd_set_smena(message: Message) -> None:
+    if not is_owner(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3 or not parts[1].isdigit() or "-" not in parts[2]:
+        await message.reply("⚠️ Format: <code>/set_smena ID 18:00-02:00</code>", parse_mode="HTML")
+        return
+    name = db.update_operator_shift(int(parts[1]), parts[2])
+    if name:
+        await message.reply(f"✅ <b>{name}</b> ning smenasi <code>{parts[2]}</code> ga o'zgartirildi!", parse_mode="HTML")
+    else:
+        await message.reply("❌ Bunday ID li operator topilmadi.")
+
+
+@dp.message(Command("set_uborka"))
+async def cmd_set_uborka(message: Message) -> None:
+    if not is_owner(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3 or not parts[1].isdigit():
+        await message.reply("⚠️ Format: <code>/set_uborka ID juma</code> (yoki <code>yoq</code>)", parse_mode="HTML")
+        return
+    day_idx = None if parts[2].lower() in ("yoq", "yo'q", "none") else db.parse_weekday(parts[2])
+    if parts[2].lower() not in ("yoq", "yo'q", "none") and day_idx is None:
+        await message.reply("⚠️ Hafta kuni noto'g'ri.", parse_mode="HTML")
+        return
+    name = db.update_operator_cleaning(int(parts[1]), day_idx)
+    if name:
+        label = db.WEEKDAYS_UZ[day_idx] if day_idx is not None else "yo'q"
+        await message.reply(f"✅ <b>{name}</b> ning uborka kuni <b>{label}</b> ga o'zgartirildi!", parse_mode="HTML")
     else:
         await message.reply("❌ Bunday ID li operator topilmadi.")
 
@@ -337,8 +423,10 @@ def _find_mentioned_operators(text: str, ops: list[dict]) -> list[dict]:
     "🌴 Dam kuni",
     "🧹 Uborka eslatmasi",
     "📸 Rasm eslatmasi",
+    "📊 Kunlik hisobot",
     "🔄 Avto rasm",
     "📋 Operatorlar",
+    "✏️ Tahrirlash",
     "📊 Joriy sozlamalar",
 }))
 async def handle_menu_buttons(message: Message, bot: Bot) -> None:
@@ -354,6 +442,23 @@ async def handle_menu_buttons(message: Message, bot: Bot) -> None:
         return
     if btn == "⬅️ Orqaga":
         await message.answer("🏠 <b>Asosiy menyu:</b>", parse_mode="HTML", reply_markup=main_menu_keyboard())
+        return
+    if btn == "📊 Kunlik hisobot":
+        await send_daily_owner_report(bot, message.chat.id, ZoneInfo(TIMEZONE))
+        return
+    if btn == "✏️ Tahrirlash":
+        await message.reply(
+            "✏️ <b>Jadvalni tahrirlash buyruqlari:</b>\n\n"
+            "• Yangi operator: <code>/add_op Ali Valiyev 18:00-02:00 yakshanba juma</code>\n"
+            "• Smenani o'zgartirish: <code>/set_smena ID 19:00-03:00</code>\n"
+            "• Dam kunini o'zgartirish: <code>/set_dam ID shanba</code>\n"
+            "• Uborka kunini o'zgartirish: <code>/set_uborka ID chorshanba</code>\n"
+            "• Username ulash: <code>/link_op ID @username</code>\n"
+            "• O'chirish: <code>/del_op ID</code>\n\n"
+            "<i>(Operator ID sini <code>📋 Operatorlar</code> tugmasidan ko'rasiz)</i>",
+            parse_mode="HTML",
+            reply_markup=settings_menu_keyboard(),
+        )
         return
     if btn == "🔄 Avto rasm":
         cur = db.get_setting("auto_photo_enabled") == "1"
@@ -451,14 +556,17 @@ async def handle_owner_free_message(message: Message, bot: Bot) -> None:
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def silent_group_auto_learn(message: Message) -> None:
     # Gruppada bollar erkin yozaveradi — bot hech qanday javob bermaydi va to'sqinlik qilmaydi,
-    # faqat jimgina ularning Telegram ID / username ini eslab qoladi (keyin otmetka qilish uchun).
+    # faqat jimgina ularning Telegram ID / username ini eslab qoladi va rasm tashlaganini belgilaydi.
     if message.from_user and not message.from_user.is_bot:
-        db.auto_link_tg_user(
+        op_id = db.auto_link_tg_user(
             tg_id=message.from_user.id,
             username=message.from_user.username or "",
             first_name=message.from_user.first_name or "",
             last_name=message.from_user.last_name or "",
         )
+        if op_id and message.photo:
+            tz = ZoneInfo(TIMEZONE)
+            db.mark_photo_submitted(op_id, datetime.now(tz).isoformat())
 
 
 async def start_health_server() -> web.AppRunner:
