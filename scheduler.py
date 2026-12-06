@@ -140,10 +140,18 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
             shift_ops.append(op)
 
     if shift_ops and db.get_setting("auto_photo_enabled") == "1":
+        shift_date = (now - timedelta(hours=6)).strftime("%Y-%m-%d")
+        now_iso = now.isoformat()
+        for op in shift_ops:
+            db.record_photo_reminder(shift_date, op["id"], target_hhmm, now_iso)
         try:
             await send_shift_end_reminder(bot, group_id, shift_ops)
         except Exception as e:
             logger.exception("Shift eslatmasini yuborishda xato: %s", e)
+
+    # 1b. 15 daqiqa ichida rasm tashlamaganlarni tekshirish
+    if db.get_setting("auto_photo_enabled") == "1":
+        await check_photo_escalations(bot, group_id, now)
 
     # 2. Har kuni ish boshlanishidan oldin kunlik jadval (kim nechada ishga keladi + kim damda)
     day_off_time = db.get_setting("day_off_remind_time").strip()
@@ -158,7 +166,6 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
         x.strip() for x in db.get_setting("cleaning_remind_times").split(",") if x.strip()
     }
     if now_hhmm in cleaning_times:
-        # Agar soat 00:00-05:59 oralig'ida bo'lsa, kechagi tungi smenaning uborka kunini ham tekshiramiz
         check_day = yesterday_idx if now.hour < 6 else today_idx
         cleaning_ops = [op for op in operators if op["cleaning_day"] == check_day]
         if cleaning_ops:
@@ -166,6 +173,99 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
                 await send_cleaning_reminder(bot, group_id, cleaning_ops, check_day)
             except Exception as e:
                 logger.exception("Uborka eslatmasini yuborishda xato: %s", e)
+
+    # 4. Har tong egaga kunlik hisobot yuborish
+    report_time = db.get_setting("daily_report_time").strip()
+    owner_id_str = db.get_setting("owner_id")
+    if now_hhmm == report_time and owner_id_str and owner_id_str.isdigit():
+        try:
+            await send_daily_owner_report(bot, int(owner_id_str), tz)
+        except Exception as e:
+            logger.exception("Kunlik hisobot yuborishda xato: %s", e)
+
+
+async def send_daily_owner_report(bot: Bot, owner_id: int, tz: ZoneInfo) -> None:
+    now = datetime.now(tz)
+    # Tungi smena kecha boshlangan bo'ladi (05:30 da kechagi sanani tekshiramiz)
+    report_dt = now - timedelta(hours=6)
+    shift_date = report_dt.strftime("%Y-%m-%d")
+    day_idx = report_dt.weekday()
+    day_name = db.WEEKDAYS_UZ[day_idx]
+
+    checks = db.get_photo_checks_for_date(shift_date)
+    ops = db.list_operators()
+    clean_ops = [op for op in ops if op["cleaning_day"] == day_idx]
+    off_ops = [op for op in ops if op["schedule"].get(str(day_idx), "").lower() == "off"]
+
+    submitted = [c for c in checks if c["submitted_at"]]
+    missed = [c for c in checks if not c["submitted_at"]]
+
+    lines = [f"📊 <b>Kunlik hisobot ({shift_date}, {day_name})</b>\n"]
+
+    if submitted:
+        lines.append(f"✅ <b>Stol rasmini tashlaganlar ({len(submitted)}):</b>")
+        for c in submitted:
+            lines.append(f"  • {c['full_name']} ({c['shift_end']})")
+    if missed:
+        lines.append(f"\n❌ <b>Stol rasmini tashlamaganlar ({len(missed)}):</b>")
+        for c in missed:
+            lines.append(f"  • {c['full_name']} ({c['shift_end']})")
+    if not checks:
+        lines.append("📸 <i>Bu smena bo'yicha rasm tekshiruvi hali qayd etilmagan.</i>")
+
+    if clean_ops:
+        lines.append("\n🧹 <b>Uborka kuni bo'lganlar:</b> " + ", ".join(o["full_name"] for o in clean_ops))
+    if off_ops:
+        lines.append("🌴 <b>Dam olganlar:</b> " + ", ".join(o["full_name"] for o in off_ops))
+
+    await bot.send_message(chat_id=owner_id, text="\n".join(lines), parse_mode="HTML")
+
+
+async def check_photo_escalations(bot: Bot, group_id: int, now: datetime) -> None:
+    pending = db.get_pending_photo_escalations()
+    if not pending:
+        return
+
+    overdue = []
+    for item in pending:
+        try:
+            reminded_dt = datetime.fromisoformat(item["reminded_at"])
+        except Exception:
+            continue
+        if (now - reminded_dt) >= timedelta(minutes=15):
+            overdue.append(item)
+
+    if not overdue:
+        return
+
+    for item in overdue:
+        db.mark_photo_escalated(item["id"])
+
+    mentions = format_mentions(overdue)
+    try:
+        await bot.send_message(
+            chat_id=group_id,
+            text=(
+                f"⚠️ <b>Qayta eslatma — stol rasmi hali tashlanmadi!</b>\n\n"
+                f"{mentions}\n\n"
+                f"Iltimos, hoziroq o'tirgan joyingizning rasmini gruppaga tashlang 📸"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        logger.exception("Qayta rasm eslatmasida xato: %s", e)
+
+    owner_id_str = db.get_setting("owner_id")
+    if owner_id_str and owner_id_str.isdigit():
+        names = ", ".join(item["full_name"] for item in overdue)
+        try:
+            await bot.send_message(
+                chat_id=int(owner_id_str),
+                text=f"🚨 <b>Rasm tashlamadi (15 daqiqa o'tdi):</b>\n{names}",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.exception("Egaga ogohlantirish yuborishda xato: %s", e)
 
 
 async def self_ping() -> None:
