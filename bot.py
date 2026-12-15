@@ -1,14 +1,23 @@
 import asyncio
+import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 from dotenv import load_dotenv
 
 import db
@@ -41,10 +50,10 @@ logger = logging.getLogger(__name__)
 dp = Dispatcher()
 
 
-def is_owner(message: Message) -> bool:
-    if not message.from_user:
+def is_owner_user(user) -> bool:
+    if not user:
         return False
-    uid = message.from_user.id
+    uid = user.id
     if ADMIN_IDS:
         return uid in ADMIN_IDS
     owner_id = db.get_setting("owner_id")
@@ -53,17 +62,23 @@ def is_owner(message: Message) -> bool:
     return str(uid) == owner_id
 
 
+def is_owner(message: Message) -> bool:
+    return is_owner_user(message.from_user)
+
+
 def format_help() -> str:
     return (
         "🤖 <b>Operatorlar nazorat boti (Tungi smena)</b>\n\n"
         "<b>Asosiy buyruqlar (faqat siz uchun):</b>\n"
         "• <code>/set_group</code> — shu gruppani asosiy gruppa qilib saqlash\n"
         "• <code>/ops</code> — barcha operatorlar ro'yxati (ID, dam va uborka kunlari)\n"
-        "• <code>/link_op ID @username</code> — operatorga Telegram username biriktirish (otmetka uchun)\n"
+        "• <code>/link_op ID @username</code> — operatorga Telegram username biriktirish\n"
         "• <code>/del_op ID</code> — operatorni o'chirish\n"
         "• <code>/uborka_vaqt 21:00,00:00</code> — uborka eslatma vaqtlarini belgilash\n"
         "• <code>/dam_vaqt 16:00</code> — dam kuni eslatma vaqtini belgilash\n"
         "• <code>/sozlamalar</code> — joriy sozlamalarni ko'rish\n\n"
+        "<b>📝 Davomat va Otmetka:</b>\n"
+        "• <code>/davomat</code> (yoki <code>/otmetka</code>) — operatorlarni bittalab otmetka qilish interaktiv tugmalarini chiqarish\n\n"
         "<b>Gruppaga xabar yuborish:</b>\n"
         "• <code>/yubor xabar matni</code> — bot nomidan gruppaga xabar yuborish\n"
         "• <code>/all xabar matni</code> — barcha operatorlarni otmetka qilib gruppaga yuborish\n\n"
@@ -86,9 +101,10 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
 def commands_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📅 Bugungi jadval"), KeyboardButton(text="🌴 Dam kuni")],
-            [KeyboardButton(text="🧹 Uborka eslatmasi"), KeyboardButton(text="📸 Rasm eslatmasi")],
-            [KeyboardButton(text="📊 Kunlik hisobot"), KeyboardButton(text="⬅️ Orqaga")],
+            [KeyboardButton(text="📅 Bugungi jadval"), KeyboardButton(text="📝 Davomat (Otmetka)")],
+            [KeyboardButton(text="🌴 Dam kuni"), KeyboardButton(text="🧹 Uborka eslatmasi")],
+            [KeyboardButton(text="📸 Rasm eslatmasi"), KeyboardButton(text="📊 Kunlik hisobot")],
+            [KeyboardButton(text="⬅️ Orqaga")],
         ],
         resize_keyboard=True,
     )
@@ -103,6 +119,100 @@ def settings_menu_keyboard() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def get_current_shift_info(tz: ZoneInfo) -> tuple[str, int]:
+    now = datetime.now(tz)
+    shift_dt = now - timedelta(hours=6) if now.hour < 6 else now
+    return shift_dt.strftime("%Y-%m-%d"), shift_dt.weekday()
+
+
+def get_attendance_data(date_str: str) -> dict:
+    raw = db.get_setting(f"attend_{date_str}")
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+def save_attendance_data(date_str: str, data: dict) -> None:
+    db.set_setting(f"attend_{date_str}", json.dumps(data, ensure_ascii=False))
+
+
+def check_user_matches_op(user, op: dict) -> bool:
+    if not user:
+        return False
+    if op.get("tg_id") and user.id == op["tg_id"]:
+        return True
+    if user.username and op.get("username"):
+        if user.username.lstrip("@").lower() == op["username"].lstrip("@").lower():
+            if not op.get("tg_id"):
+                db.auto_link_tg_user(
+                    tg_id=user.id,
+                    username=user.username,
+                    first_name=user.first_name or "",
+                    last_name=user.last_name or "",
+                )
+            return True
+    user_fullname = f"{user.first_name or ''} {user.last_name or ''}".strip().lower()
+    op_name = op.get("full_name", "").strip().lower()
+    if op_name and op_name in user_fullname:
+        return True
+    return False
+
+
+def generate_attendance_card(shift_date: str, day_idx: int) -> tuple[str, InlineKeyboardMarkup]:
+    ops = db.list_operators()
+    att_data = get_attendance_data(shift_date)
+    day_name = db.WEEKDAYS_UZ[day_idx]
+
+    working_ops = []
+    off_ops = []
+    for op in ops:
+        shift = op["schedule"].get(str(day_idx), "").strip()
+        if shift and shift.lower() != "off":
+            working_ops.append(op)
+        elif shift.lower() == "off":
+            off_ops.append(op)
+
+    target_ops = working_ops if working_ops else ops
+
+    lines = [
+        f"📋 <b>Davomat (Otmetka) — {shift_date} ({day_name})</b>",
+        "👇 Operatorlar, smenaga kelganingizni tasdiqlash uchun o'z ismingiz tugmasiga bosing:\n",
+    ]
+
+    kb_rows = []
+    for op in target_ops:
+        op_id_str = str(op["id"])
+        shift = op["schedule"].get(str(day_idx), "")
+        shift_text = f" ({shift})" if shift and shift.lower() != "off" else ""
+
+        info = att_data.get(op_id_str)
+        if info and info.get("status") == "present":
+            t = info.get("time", "")
+            lines.append(f"✅ <b>{op['full_name']}</b>{shift_text} — Keldi ({t})")
+            btn_text = f"✅ {op['full_name']} ({t})"
+        else:
+            lines.append(f"⏳ <b>{op['full_name']}</b>{shift_text} — Kutilmoqda")
+            btn_text = f"⏳ {op['full_name']}"
+
+        kb_rows.append(
+            [InlineKeyboardButton(text=btn_text, callback_data=f"att:tg:{op['id']}:{shift_date}")]
+        )
+
+    if off_ops and working_ops:
+        lines.append(f"\n🌴 <i>Dam olish kuni: {', '.join(o['full_name'] for o in off_ops)}</i>")
+
+    control_row = [
+        InlineKeyboardButton(text="🔄 Yangilash", callback_data=f"att:ref:{shift_date}"),
+        InlineKeyboardButton(text="👑 Barchasi keldi", callback_data=f"att:all:{shift_date}"),
+    ]
+    kb_rows.append(control_row)
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
 @dp.message(Command("start", "help"))
@@ -136,6 +246,112 @@ async def cmd_set_group(message: Message) -> None:
     await message.reply(f"✅ Gruppa saqlandi! ID: <code>{message.chat.id}</code>", parse_mode="HTML")
 
 
+@dp.message(Command("davomat", "otmetka"))
+async def cmd_davomat(message: Message, bot: Bot) -> None:
+    if message.chat.type == "private" and not is_owner(message):
+        return
+
+    tz = ZoneInfo(TIMEZONE)
+    shift_date, day_idx = get_current_shift_info(tz)
+    text, kb = generate_attendance_card(shift_date, day_idx)
+
+    if message.chat.type in ("group", "supergroup"):
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    group_id_str = db.get_setting("group_id")
+    if group_id_str:
+        await bot.send_message(chat_id=int(group_id_str), text=text, reply_markup=kb, parse_mode="HTML")
+        await message.reply("✅ Davomat kartasi guruhga yuborildi!", reply_markup=main_menu_keyboard())
+    else:
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("att:"))
+async def handle_attendance_callback(callback: CallbackQuery) -> None:
+    parts = callback.data.split(":")
+    action = parts[1]
+    shift_date = parts[-1]
+
+    tz = ZoneInfo(TIMEZONE)
+    try:
+        shift_dt = datetime.strptime(shift_date, "%Y-%m-%d")
+        day_idx = shift_dt.weekday()
+    except Exception:
+        shift_date, day_idx = get_current_shift_info(tz)
+
+    admin = is_owner_user(callback.from_user)
+    att_data = get_attendance_data(shift_date)
+    ops = db.list_operators()
+
+    if action == "tg":
+        op_id = int(parts[2])
+        target_op = next((o for o in ops if o["id"] == op_id), None)
+        if not target_op:
+            await callback.answer("❌ Operator topilmadi!", show_alert=True)
+            return
+
+        is_self = check_user_matches_op(callback.from_user, target_op)
+
+        if not admin and not is_self:
+            await callback.answer(
+                f"⚠️ Bu tugma faqat {target_op['full_name']} yoki bot egasi uchun!",
+                show_alert=True,
+            )
+            return
+
+        op_id_str = str(op_id)
+        current = att_data.get(op_id_str)
+        now_time = datetime.now(tz).strftime("%H:%M")
+
+        if current and current.get("status") == "present":
+            if admin:
+                del att_data[op_id_str]
+                save_attendance_data(shift_date, att_data)
+                await callback.answer(f"⏳ {target_op['full_name']} kutilmoqda holatiga qaytarildi.")
+            else:
+                await callback.answer(f"✅ Siz allaqachon otmetka qilingansiz ({current.get('time')})!", show_alert=True)
+                return
+        else:
+            att_data[op_id_str] = {
+                "status": "present",
+                "time": now_time,
+                "by": "admin" if admin and not is_self else "self",
+                "marked_by": callback.from_user.id,
+            }
+            save_attendance_data(shift_date, att_data)
+            await callback.answer(f"✅ {target_op['full_name']} smenaga keldi deb qayd etildi! ({now_time})")
+
+    elif action == "all":
+        if not admin:
+            await callback.answer("⚠️ Barchasini birdan faqat admin belgilashi mumkin!", show_alert=True)
+            return
+        now_time = datetime.now(tz).strftime("%H:%M")
+        for op in ops:
+            op_id_str = str(op["id"])
+            if op_id_str not in att_data:
+                att_data[op_id_str] = {
+                    "status": "present",
+                    "time": now_time,
+                    "by": "admin",
+                    "marked_by": callback.from_user.id,
+                }
+        save_attendance_data(shift_date, att_data)
+        await callback.answer("✅ Barcha operatorlar keldi deb belgilandi!")
+
+    elif action == "ref":
+        await callback.answer("🔄 Davomat yangilandi.")
+
+    text, kb = generate_attendance_card(shift_date, day_idx)
+    try:
+        if callback.message:
+            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest:
+        pass
+    except Exception as e:
+        logger.error("Davomat xabarini tahrirlashda xato: %s", e)
+
+
 @dp.message(Command("link_op"))
 async def cmd_link_op(message: Message) -> None:
     if not is_owner(message):
@@ -162,7 +378,6 @@ async def cmd_link_op(message: Message) -> None:
 async def cmd_add_op(message: Message) -> None:
     if not is_owner(message):
         return
-    # Format: /add_op Ism Familiya 18:00-02:00 shanba juma
     parts = (message.text or "").split()
     if len(parts) < 5:
         await message.reply(
@@ -338,6 +553,7 @@ async def cmd_settings(message: Message) -> None:
         f"• <code>/dam_vaqt 15:00</code>\n"
         f"• <code>/uborka_vaqt 21:00,00:00</code>\n"
         f"• <code>/link_op ID @username</code>\n"
+        f"• <code>/davomat</code> (otmetka qilish)\n"
         f"• Gruppada <code>/set_group</code>",
         parse_mode="HTML",
         reply_markup=main_menu_keyboard() if message.chat.type == "private" else None,
@@ -420,6 +636,7 @@ def _find_mentioned_operators(text: str, ops: list[dict]) -> list[dict]:
     "⚙️ Sozlamalar",
     "⬅️ Orqaga",
     "📅 Bugungi jadval",
+    "📝 Davomat (Otmetka)",
     "🌴 Dam kuni",
     "🧹 Uborka eslatmasi",
     "📸 Rasm eslatmasi",
@@ -445,6 +662,9 @@ async def handle_menu_buttons(message: Message, bot: Bot) -> None:
         return
     if btn == "📊 Kunlik hisobot":
         await send_daily_owner_report(bot, message.chat.id, ZoneInfo(TIMEZONE))
+        return
+    if btn == "📝 Davomat (Otmetka)":
+        await cmd_davomat(message, bot)
         return
     if btn == "✏️ Tahrirlash":
         await message.reply(
@@ -555,8 +775,6 @@ async def handle_owner_free_message(message: Message, bot: Bot) -> None:
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def silent_group_auto_learn(message: Message) -> None:
-    # Gruppada bollar erkin yozaveradi — bot hech qanday javob bermaydi va to'sqinlik qilmaydi,
-    # faqat jimgina ularning Telegram ID / username ini eslab qoladi va rasm tashlaganini belgilaydi.
     if message.from_user and not message.from_user.is_bot:
         op_id = db.auto_link_tg_user(
             tg_id=message.from_user.id,
