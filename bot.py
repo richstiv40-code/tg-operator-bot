@@ -92,7 +92,8 @@ def format_help() -> str:
 def main_menu_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="📌 Buyruqlar"), KeyboardButton(text="⚙️ Sozlamalar")],
+            [KeyboardButton(text="📌 Buyruqlar"), KeyboardButton(text="📥 Ma'lumot kiritish")],
+            [KeyboardButton(text="⚙️ Sozlamalar")],
         ],
         resize_keyboard=True,
     )
@@ -736,12 +737,90 @@ async def handle_menu_buttons(message: Message, bot: Bot) -> None:
         await message.reply("✅ Gruppaga yuborildi!", reply_markup=main_menu_keyboard())
 
 
+@dp.message(F.chat.type == "private", F.text == "📥 Ma'lumot kiritish")
+async def start_batch_input(message: Message) -> None:
+    if not is_owner(message):
+        return
+    db.set_setting(f"batch_{message.from_user.id}", json.dumps([]))
+    kb = ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🏁 Tugatish va yuborish"), KeyboardButton(text="❌ Bekor qilish")],
+            [KeyboardButton(text="⬅️ Orqaga")],
+        ],
+        resize_keyboard=True,
+    )
+    await message.reply(
+        "📝 <b>Ma'lumotlarni bittalab kiritish rejimi boshlandi.</b>\n\n"
+        "Endi botga ma'lumotlarni bittalab yuboravering. Hammasini kiritib bo'lgach, "
+        "<b>\"🏁 Tugatish va yuborish\"</b> tugmasini bosing.",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+
+
+@dp.message(F.chat.type == "private", F.text == "❌ Bekor qilish")
+async def cancel_batch_input(message: Message) -> None:
+    if not is_owner(message):
+        return
+    db.set_setting(f"batch_{message.from_user.id}", "")
+    await message.reply("❌ Ma'lumot kiritish bekor qilindi.", reply_markup=main_menu_keyboard())
+
+
+@dp.message(F.chat.type == "private", F.text == "🏁 Tugatish va yuborish")
+async def finish_batch_input(message: Message, bot: Bot) -> None:
+    if not is_owner(message):
+        return
+    raw = db.get_setting(f"batch_{message.from_user.id}")
+    db.set_setting(f"batch_{message.from_user.id}", "")
+
+    items = []
+    try:
+        if raw:
+            items = json.loads(raw)
+    except Exception:
+        pass
+
+    if not items:
+        await message.reply("⚠️ Hozircha hech qanday ma'lumot kiritilmadi.", reply_markup=main_menu_keyboard())
+        return
+
+    group_id_str = db.get_setting("group_id")
+    if not group_id_str:
+        await message.reply("⚠️ Avval gruppada <code>/set_group</code> deb yozib gruppani saqlang.", parse_mode="HTML", reply_markup=main_menu_keyboard())
+        return
+
+    group_id = int(group_id_str)
+    ops = db.list_operators()
+    from scheduler import format_mentions
+
+    combined_text = "\n".join(items)
+    matched = _find_mentioned_operators(combined_text, ops)
+    final_text = f"{combined_text}\n\n{format_mentions(matched)}" if matched else combined_text
+
+    await bot.send_message(chat_id=group_id, text=final_text, parse_mode="HTML")
+    await message.reply(f"✅ Kiritilgan {len(items)} ta ma'lumot va {len(matched)} ta otmetka gruppaga yuborildi!", reply_markup=main_menu_keyboard())
+
+
 @dp.message(F.chat.type == "private")
 async def handle_owner_free_message(message: Message, bot: Bot) -> None:
     if not is_owner(message):
         return
     if message.text and message.text.startswith("/"):
         return
+
+    raw_batch = db.get_setting(f"batch_{message.from_user.id}")
+    if raw_batch != "":
+        try:
+            items = json.loads(raw_batch) if raw_batch else []
+        except Exception:
+            items = []
+        
+        text_to_add = message.caption or message.text or ""
+        if text_to_add:
+            items.append(text_to_add)
+            db.set_setting(f"batch_{message.from_user.id}", json.dumps(items, ensure_ascii=False))
+            await message.reply(f"✅ Ma'lumot qo'shildi (Jami: {len(items)} ta). Davom eting yoki \"🏁 Tugatish va yuborish\" ni bosing.")
+            return
 
     group_id_str = db.get_setting("group_id")
     if not group_id_str:
