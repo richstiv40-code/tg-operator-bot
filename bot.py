@@ -862,6 +862,8 @@ async def silent_group_auto_learn(message: Message) -> None:
             first_name=message.from_user.first_name or "",
             last_name=message.from_user.last_name or "",
         )
+        if message.from_user.username:
+            db.update_operator_username_by_tg(message.from_user.id, message.from_user.username)
         if op_id and message.photo:
             tz = ZoneInfo(TIMEZONE)
             shift_date, _ = get_current_shift_info(tz)
