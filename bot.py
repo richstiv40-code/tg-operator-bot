@@ -741,6 +741,7 @@ async def handle_menu_buttons(message: Message, bot: Bot) -> None:
 async def start_batch_input(message: Message) -> None:
     if not is_owner(message):
         return
+    db.get_setting(f"batch_{message.from_user.id}") # safe read
     db.set_setting(f"batch_{message.from_user.id}", json.dumps([]))
     kb = ReplyKeyboardMarkup(
         keyboard=[
@@ -863,7 +864,8 @@ async def silent_group_auto_learn(message: Message) -> None:
         )
         if op_id and message.photo:
             tz = ZoneInfo(TIMEZONE)
-            db.mark_photo_submitted(op_id, datetime.now(tz).isoformat())
+            shift_date, _ = get_current_shift_info(tz)
+            db.mark_photo_submitted(op_id, shift_date, datetime.now(tz).isoformat())
 
 
 async def start_health_server() -> web.AppRunner:
