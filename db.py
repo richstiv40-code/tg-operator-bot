@@ -179,6 +179,17 @@ def link_username(op_id: int, username: str) -> Optional[str]:
         return row["full_name"]
 
 
+def update_operator_username_by_tg(tg_id: int, username: str) -> None:
+    clean_username = username.lstrip("@").strip().lower()
+    if not clean_username:
+        return
+    with DBWrapper() as conn:
+        conn.execute(
+            "UPDATE operators SET username = ? WHERE tg_id = ? AND (username = '' OR username IS NULL)",
+            (clean_username, tg_id),
+        )
+
+
 def update_operator_day_off(op_id: int, day_idx: int) -> Optional[str]:
     with DBWrapper() as conn:
         conn.execute("SELECT full_name, schedule_json FROM operators WHERE id = ?", (op_id,))
