@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 from datetime import datetime, timedelta
@@ -72,6 +73,7 @@ async def send_daily_briefing(bot: Bot, group_id: int, operators: list[dict], da
     if off_lines:
         parts.append("\n🌴 <b>Bugun dam olayotganlar:</b>\n" + "\n".join(off_lines))
 
+    parts.append("\n💡 <i>Kelganingizni belgilash uchun: <code>/davomat</code></i>")
     await bot.send_message(chat_id=group_id, text="\n".join(parts), parse_mode="HTML")
 
 
@@ -120,10 +122,6 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
     if not operators:
         return
 
-    # 1. Ish vaqti tugashiga 5 minut qolganda rasm so'rash
-    # Tungi smenalar (masalan 18:00-02:00) kecha boshlangan bo'ladi, shuning uchun:
-    # - kechagi smena yarim tundan o'tib bugun target_time da tugasa -> qo'shamiz
-    # - bugungi smena yarim tundan o'tmay bugun target_time da tugasa -> qo'shamiz
     target_dt = now + timedelta(minutes=5)
     target_hhmm = target_dt.strftime("%H:%M")
     target_day_idx = target_dt.weekday()
@@ -149,11 +147,9 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
         except Exception as e:
             logger.exception("Shift eslatmasini yuborishda xato: %s", e)
 
-    # 1b. 15 daqiqa ichida rasm tashlamaganlarni tekshirish
     if db.get_setting("auto_photo_enabled") == "1":
         await check_photo_escalations(bot, group_id, now)
 
-    # 2. Har kuni ish boshlanishidan oldin kunlik jadval (kim nechada ishga keladi + kim damda)
     day_off_time = db.get_setting("day_off_remind_time").strip()
     if now_hhmm == day_off_time:
         try:
@@ -161,7 +157,6 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
         except Exception as e:
             logger.exception("Kunlik jadval eslatmasini yuborishda xato: %s", e)
 
-    # 3. Uborka kuni eslatmasi (har bir operatorning o'z uborka kuni bo'yicha)
     cleaning_times = {
         x.strip() for x in db.get_setting("cleaning_remind_times").split(",") if x.strip()
     }
@@ -174,7 +169,6 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
             except Exception as e:
                 logger.exception("Uborka eslatmasini yuborishda xato: %s", e)
 
-    # 4. Har tong egaga kunlik hisobot yuborish
     report_time = db.get_setting("daily_report_time").strip()
     owner_id_str = db.get_setting("owner_id")
     if now_hhmm == report_time and owner_id_str and owner_id_str.isdigit():
@@ -186,7 +180,6 @@ async def check_schedules(bot: Bot, tz: ZoneInfo) -> None:
 
 async def send_daily_owner_report(bot: Bot, owner_id: int, tz: ZoneInfo) -> None:
     now = datetime.now(tz)
-    # Tungi smena kecha boshlangan bo'ladi (05:30 da kechagi sanani tekshiramiz)
     report_dt = now - timedelta(hours=6)
     shift_date = report_dt.strftime("%Y-%m-%d")
     day_idx = report_dt.weekday()
@@ -196,14 +189,41 @@ async def send_daily_owner_report(bot: Bot, owner_id: int, tz: ZoneInfo) -> None
     ops = db.list_operators()
     clean_ops = [op for op in ops if op["cleaning_day"] == day_idx]
     off_ops = [op for op in ops if op["schedule"].get(str(day_idx), "").lower() == "off"]
+    working_ops = [op for op in ops if op["schedule"].get(str(day_idx), "").lower() != "off"]
 
     submitted = [c for c in checks if c["submitted_at"]]
     missed = [c for c in checks if not c["submitted_at"]]
 
     lines = [f"📊 <b>Kunlik hisobot ({shift_date}, {day_name})</b>\n"]
 
+    att_data = {}
+    raw_att = db.get_setting(f"attend_{shift_date}")
+    if raw_att:
+        try:
+            att_data = json.loads(raw_att)
+        except Exception:
+            pass
+
+    present_lines = []
+    waiting_lines = []
+    for op in (working_ops or ops):
+        info = att_data.get(str(op["id"]))
+        if info and info.get("status") == "present":
+            present_lines.append(f"  • {op['full_name']} ({info.get('time', '')})")
+        else:
+            waiting_lines.append(f"  • {op['full_name']}")
+
+    lines.append(f"📝 <b>Davomat (Otmetka) natijasi:</b>")
+    if present_lines:
+        lines.append(f"✅ <b>Kelganlar ({len(present_lines)}):</b>")
+        lines.extend(present_lines)
+    if waiting_lines:
+        lines.append(f"⏳ <b>Otmetka qilmaganlar ({len(waiting_lines)}):</b>")
+        lines.extend(waiting_lines)
+    lines.append("")
+
     if submitted:
-        lines.append(f"✅ <b>Stol rasmini tashlaganlar ({len(submitted)}):</b>")
+        lines.append(f"📸 <b>Stol rasmini tashlaganlar ({len(submitted)}):</b>")
         for c in submitted:
             lines.append(f"  • {c['full_name']} ({c['shift_end']})")
     if missed:
